@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { getConfig } from './config.js'
 import type { BaselineOwner } from './baseline.js'
-import { normalizeDrive, toRelative } from './workspace.js'
+import { normalizeDrive, resolveFileInRoot, toRelative } from './workspace.js'
 
 export const CHECKPOINT_EXCLUSIONS = ['.git', 'node_modules', 'dist', 'build', 'coverage', '.cache', '.next', '.turbo']
 export interface Snapshot {
@@ -50,6 +50,7 @@ const states = new Map<BaselineOwner, Map<string, State>>()
 const activeRoots = new Map<string, Set<State>>()
 const GLOBAL = 'evidence:global'
 const directCheckpoints = new Map<BaselineOwner, Map<string, ExecutionCheckpoint>>()
+const hashText = (text: string) => createHash('sha256').update(text).digest('hex')
 export async function beginDirectCheckpoint(root: string, owner: BaselineOwner | undefined, file: string, signal?: AbortSignal): Promise<void> {
   const entries = directCheckpoints.get(owner ?? GLOBAL) ?? new Map<string, ExecutionCheckpoint>()
   if (!entries.has(file)) entries.set(file, await beginCheckpoint(root, owner, 'edit', file, signal))
@@ -169,11 +170,17 @@ function append(state: State, changes: ChangeEvidence[]): void {
   if (changes.length > remaining) state.reasons.add('change evidence event budget exceeded')
   if (state.reasons.size > 100) state.reasons = new Set([...state.reasons].slice(0, 99).concat('reason budget exceeded'))
 }
-export interface ExecutionCheckpoint { root: string; state: State; before: Snapshot; tool: string; target?: string; targets?: string[]; changes?: ChangeEvidence[]; commitInvalid?: boolean; commit?: { before: string | null; after: string } }
+export interface ExecutionCheckpoint { root: string; state: State; before: Snapshot; tool: string; target?: string; targets?: string[]; changes?: ChangeEvidence[]; commitInvalid?: boolean; commit?: { before: string | null; after: string }; patchCommits?: Map<string, { before: string | null; after: string | null }>; patchDeclaredTargets?: readonly string[] | null; emptyPatch?: boolean }
 export function finalizeCheckpoint(checkpoint: ExecutionCheckpoint, result: unknown): void {
   if (result && typeof result === 'object' && (result as { isError?: boolean }).isError) {
     for (const change of checkpoint.changes ?? []) { if (change.outcome !== 'cancelled') change.outcome = 'failure'; change.attribution = 'unattributed' }
     if (checkpoint.changes?.length) checkpoint.state.reasons.add('authoritative tool result failed after filesystem effects')
+    if (checkpoint.emptyPatch) {
+      checkpoint.emptyPatch = false
+      checkpoint.patchCommits = undefined
+      checkpoint.commitInvalid = true
+      checkpoint.state.reasons.add('authoritative apply_patch result failed; attribution unavailable')
+    }
   }
 }
 /** Validate canonical DSH commit bytes; a successful call alone does not prove disk contents. */
@@ -186,10 +193,110 @@ export function confirmToolCommit(checkpoint: ExecutionCheckpoint, result: unkno
     checkpoint.commitInvalid = true
     return
   }
-  const hash = (text: string) => createHash('sha256').update(text).digest('hex')
-  checkpoint.commit = { before: commit.before === null ? null : hash(commit.before), after: hash(commit.after) }
+  checkpoint.commit = { before: commit.before === null ? null : hashText(commit.before), after: hashText(commit.after) }
 }
-export async function beginCheckpoint(root: string, owner: BaselineOwner | undefined, tool: string, target?: string, signal?: AbortSignal): Promise<ExecutionCheckpoint> {
+/** Validate canonical DSH apply_patch commit bytes; a successful call alone does not prove full application. */
+export function confirmPatchCommit(checkpoint: ExecutionCheckpoint, result: unknown, declaredPatchTargets?: readonly string[] | null): void {
+  const invalid = (reason: string) => { checkpoint.state.reasons.add(reason); checkpoint.commitInvalid = true }
+  const metadataInvalid = () => invalid('canonical apply_patch operation metadata unavailable or inconsistent')
+  const value = result && typeof result === 'object' ? (result as { value?: unknown }).value : undefined
+  const patch = value as { phase?: unknown; cancelled?: unknown; operations?: unknown; affectedPaths?: unknown } | undefined
+  if (!patch || typeof patch !== 'object' || patch.phase !== 'commit' || typeof patch.cancelled !== 'boolean' || !Array.isArray(patch.operations)
+    || !Array.isArray(patch.affectedPaths) || patch.affectedPaths.some((entry) => typeof entry !== 'string')) {
+    invalid('canonical apply_patch commit payload unavailable or incomplete')
+    return
+  }
+  if (patch.cancelled) { invalid('apply_patch cancelled; attribution unavailable'); return }
+  if (patch.operations.length === 0) {
+    // A genuinely empty patch is not attribution, but it must not poison a
+    // turn either. Admit it only when every observable agrees it was empty:
+    // a non-error canonical commit, dense empty operation/affected lists,
+    // explicit information that the dispatched input declared no targets,
+    // and (checked again at checkpoint end) no filesystem change in-window.
+    const denseEmpty = (value: unknown) => Array.isArray(value) && value.length === 0 && Object.keys(value).length === 0
+    const declared = declaredPatchTargets !== undefined ? declaredPatchTargets : checkpoint.patchDeclaredTargets
+    const resultFailed = !!result && typeof result === 'object' && (result as { isError?: unknown }).isError === true
+    if (resultFailed || !denseEmpty(patch.affectedPaths)) { invalid(resultFailed ? 'apply_patch commit contains no operations; attribution unavailable' : 'canonical apply_patch affectedPaths disagree with committed changes'); return }
+    if (!denseEmpty(patch.operations) || !denseEmpty(declared)) { invalid('apply_patch commit contains no operations; attribution unavailable'); return }
+    checkpoint.emptyPatch = true
+    checkpoint.patchCommits = new Map()
+    return
+  }
+  const commits = new Map<string, { before: string | null; after: string | null }>()
+  const kinds = ['add', 'update', 'delete', 'move']
+  const statuses = ['completed', 'failed', 'unknown', 'skipped']
+  let previousPatchLine = 0
+  for (const [position, entry] of patch.operations.entries()) {
+    const operation = entry as { index?: unknown; kind?: unknown; path?: unknown; destination?: unknown; patchLine?: unknown; status?: unknown; changes?: unknown } | undefined
+    if (!operation || typeof operation !== 'object'
+      || operation.index !== position || typeof operation.kind !== 'string' || !kinds.includes(operation.kind)
+      || typeof operation.path !== 'string' || operation.path === ''
+      || !Number.isInteger(operation.patchLine) || (operation.patchLine as number) < 1 || (operation.patchLine as number) <= previousPatchLine
+      || !statuses.includes(operation.status as string)
+      || (operation.kind === 'move' ? (typeof operation.destination !== 'string' || operation.destination === '') : operation.destination !== undefined)) {
+      metadataInvalid()
+      return
+    }
+    previousPatchLine = operation.patchLine as number
+    if (operation.status !== 'completed') {
+      invalid('apply_patch did not complete every operation; attribution unavailable')
+      return
+    }
+    if (!Array.isArray(operation.changes) || operation.changes.length === 0) {
+      invalid('canonical apply_patch change payload unavailable')
+      return
+    }
+    const operationAbs = resolveFileInRoot(checkpoint.root, operation.path)
+    const destinationAbs = operation.destination === undefined ? undefined : resolveFileInRoot(checkpoint.root, operation.destination as string)
+    if (!operationAbs || (operation.kind === 'move' && !destinationAbs)) { invalid('apply_patch change path outside workspace scope'); return }
+    const operationFile = toRelative(operationAbs, checkpoint.root)
+    const destinationFile = destinationAbs ? toRelative(destinationAbs, checkpoint.root) : undefined
+    const expectedFiles = operation.kind === 'move' ? [operationFile, destinationFile!] : [operationFile]
+    if (operation.changes.length !== expectedFiles.length) { metadataInvalid(); return }
+    const operationChanges = new Set<string>()
+    for (const raw of operation.changes) {
+      const change = raw as { path?: unknown; before?: unknown; after?: unknown } | undefined
+      if (!change || typeof change !== 'object' || typeof change.path !== 'string'
+        || (change.before !== null && typeof change.before !== 'string') || (change.after !== null && typeof change.after !== 'string')) {
+        invalid('canonical apply_patch change payload unavailable')
+        return
+      }
+      const abs = resolveFileInRoot(checkpoint.root, change.path)
+      if (!abs) { invalid('apply_patch change path outside workspace scope'); return }
+      const file = toRelative(abs, checkpoint.root)
+      if (!expectedFiles.includes(file) || operationChanges.has(file)) { metadataInvalid(); return }
+      operationChanges.add(file)
+      if (commits.has(file)) { invalid('apply_patch targets overlap within one call; attribution unavailable'); return }
+      const patternValid = operation.kind === 'add' ? change.after !== null
+        : operation.kind === 'delete' ? change.before !== null && change.after === null
+        : operation.kind === 'move' ? file === destinationFile ? change.after !== null : change.before !== null && change.after === null
+        : change.before !== null && change.after !== null
+      if (!patternValid) { metadataInvalid(); return }
+      const before = change.before === null ? null : hashText(change.before as string)
+      const after = change.after === null ? null : hashText(change.after as string)
+      if ((before === null && after === null) || (before !== null && before === after)) {
+        invalid('canonical apply_patch change payload unavailable')
+        return
+      }
+      commits.set(file, { before, after })
+    }
+    if (operationChanges.size !== expectedFiles.length) { metadataInvalid(); return }
+  }
+  const affected = new Set<string>()
+  for (const entry of patch.affectedPaths) {
+    if (typeof entry !== 'string') { invalid('canonical apply_patch affectedPaths disagree with committed changes'); return }
+    const abs = resolveFileInRoot(checkpoint.root, entry as string)
+    const file = abs ? toRelative(abs, checkpoint.root) : undefined
+    if (!file || affected.has(file)) { invalid('canonical apply_patch affectedPaths disagree with committed changes'); return }
+    affected.add(file)
+  }
+  if (affected.size !== commits.size || [...affected].some((file) => !commits.has(file))) {
+    invalid('canonical apply_patch affectedPaths disagree with committed changes')
+    return
+  }
+  checkpoint.patchCommits = commits
+}
+export async function beginCheckpoint(root: string, owner: BaselineOwner | undefined, tool: string, target?: string, signal?: AbortSignal, options?: { patch?: boolean; patchDeclaredTargets?: readonly string[] | null }): Promise<ExecutionCheckpoint> {
   root = normalizeDrive(path.resolve(root))
   const state = stateFor(root, owner)
   if (state.active++) state.reasons.add('overlapping execution windows; attribution unavailable')
@@ -206,8 +313,8 @@ export async function beginCheckpoint(root: string, owner: BaselineOwner | undef
     state.reasons.add('workspace changed outside an observed execution')
   }
   // A general executable may write outside the root, excluded trees or continue in background.
-  if (!['edit', 'write', 'read', 'read_image'].includes(tool)) state.reasons.add('general execution has no confined filesystem mutation contract')
-  return { root, state, before, tool, target: target && toRelative(path.resolve(target), root) }
+  if (!['edit', 'write', 'read', 'read_image'].includes(tool) && !options?.patch) state.reasons.add('general execution has no confined filesystem mutation contract')
+  return { root, state, before, tool, target: target && toRelative(path.resolve(target), root), patchDeclaredTargets: options?.patchDeclaredTargets }
 }
 export async function endCheckpoint(checkpoint: ExecutionCheckpoint, outcome: ChangeEvidence['outcome']): Promise<ChangeEvidence[]> {
   const { state, root, before, target, tool } = checkpoint
@@ -223,9 +330,38 @@ export async function endCheckpoint(checkpoint: ExecutionCheckpoint, outcome: Ch
       state.reasons.add('canonical commit bytes disagree with execution checkpoints; possible concurrent writer')
     }
   }
+  if (checkpoint.patchCommits) {
+    for (const [file, expected] of checkpoint.patchCommits) {
+      const beforeHash = before.files.get(file)?.split(':')[1] ?? null
+      const afterHash = after.files.get(file)?.split(':')[1] ?? null
+      if (beforeHash !== expected.before || afterHash !== expected.after) {
+        checkpoint.commitInvalid = true
+        state.reasons.add('canonical commit bytes disagree with execution checkpoints; possible concurrent writer')
+      }
+    }
+  }
+  if (checkpoint.emptyPatch) {
+    // The empty commit is admitted only if this whole window stayed empty:
+    // a successful outcome, complete snapshots on both sides with no diff,
+    // and no overlapping/reentrant window. State reasons are monotonic, so
+    // an overlap recorded earlier in the turn stays visible here as well.
+    const overlapping = state.active !== 1 || state.reasons.has('overlapping execution windows; attribution unavailable')
+    if (outcome !== 'success' || !before.complete || !after.complete || overlapping || snapshotChanges(before, after).length) {
+      checkpoint.emptyPatch = false
+      checkpoint.patchCommits = undefined
+      checkpoint.commitInvalid = true
+      state.reasons.add('canonical empty apply_patch commit disagrees with execution checkpoints; possible concurrent writer')
+    }
+  } else if (tool === 'apply_patch' && Array.isArray(checkpoint.patchDeclaredTargets) && checkpoint.patchDeclaredTargets.length === 0 && !checkpoint.commitInvalid) {
+    // A declared-empty patch that never produced a validated empty commit
+    // (tool error, throw, or cancellation before confirm) fails closed
+    // even when the window shows no filesystem change.
+    checkpoint.commitInvalid = true
+    state.reasons.add('apply_patch commit contains no operations; attribution unavailable')
+  }
   const changes = snapshotChanges(before, after).map((change): ChangeEvidence => ({ ...change, tool, outcome,
     attribution: outcome === 'success' && !checkpoint.commitInvalid && !state.reasons.has('overlapping execution windows; attribution unavailable')
-      && (target === change.file || checkpoint.targets?.includes(change.file)) && state.active === 1 ? 'tool-target' : 'unattributed',
+      && (target === change.file || checkpoint.targets?.includes(change.file) || checkpoint.patchCommits?.has(change.file)) && state.active === 1 ? 'tool-target' : 'unattributed',
   }))
   for (const change of changes) if (change.attribution === 'unattributed') state.reasons.add('observed changes have uncertain authorship')
   append(state, changes)
