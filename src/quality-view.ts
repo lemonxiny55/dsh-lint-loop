@@ -1,5 +1,5 @@
 /** Native DSH tool-card presenters: pure, replayable and optional on older UIs. */
-import type { ToolCallView, ToolResultView } from '@deepseek-ai/dsh-tools/presentation'
+import type { ToolCallView, ToolResultView } from '@deepseek-ai/dsh-tools'
 import type { QualityReceipt } from './quality.js'
 
 export function qualityCallView(): ToolCallView {

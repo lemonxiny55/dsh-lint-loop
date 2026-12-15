@@ -103,7 +103,7 @@ pnpm build
 dsh plugin --profile web add /absolute/path/to/dsh-lint-loop
 ```
 
-No linter, compiler or test framework is bundled: use the repository's installed tools. Node 22/24 are supported. The DSH peer policy remains `>=0.1.0-rc.1 <0.2.0-0 || >=0.2.0-0 <0.3.0-0`; the existing Cordis peer remains `^4.0.1`.
+No linter, compiler or test framework is bundled: use the repository's installed tools. Node 22/24 are supported. The DSH peer policy remains `>=0.1.0-rc.1 <0.2.0-0 || >=0.2.0-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`; the existing Cordis peer remains `^4.0.1`.
 
 ## Modes
 

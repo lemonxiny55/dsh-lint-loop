@@ -37,6 +37,12 @@ jobs:
           npm install --prefix .cache/demo-v070 eslint@10.12.0 typescript@6.0.3 vitest@4.1.11 --no-audit --no-fund
       - name: Latest published DSH API
         run: node scripts/check-dsh-api.mjs
+      - name: Install exact published DSH 0.3.0-rc.2
+        if: matrix.node-version == 24
+        run: npm install --prefix .cache/dsh030 @deepseek-ai/dsh@0.3.0-rc.2 @deepseek-ai/dsh-tools@0.3.0-rc.2 @deepseek-ai/cordis@4.2.0 --no-audit --no-fund
+      - name: DSH 0.3.0-rc.2 API
+        if: matrix.node-version == 24
+        run: node scripts/check-dsh-api.mjs .cache/dsh030 "DSH 0.3.0-rc.2"
       - name: Real DSH AgentLoop with real lint, compiler and tests
         run: node scripts/dsh-runtime-demo.mjs
       - uses: actions/upload-artifact@v4
