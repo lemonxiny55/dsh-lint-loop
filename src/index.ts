@@ -144,12 +144,18 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
       const patchRollbacks = new WeakMap<object, { owner: BaselineOwner | undefined; targets: Array<{ abs: string; wasEdited: boolean }> }>()
       const rollbackDirect = (execution: object): void => {
         const pending = directRollbacks.get(execution)
-        if (pending && !pending.wasEdited) unmarkTurnEdited(pending.owner, pending.abs)
+        if (pending) {
+          if (!pending.wasEdited) unmarkTurnEdited(pending.owner, pending.abs)
+          section?.invalidate([pending.abs], pending.owner)
+        }
         directRollbacks.delete(execution)
       }
       const rollbackPatch = (execution: object): void => {
         const pending = patchRollbacks.get(execution)
-        if (pending) for (const target of pending.targets) if (!target.wasEdited) unmarkTurnEdited(pending.owner, target.abs)
+        if (pending) {
+          for (const target of pending.targets) if (!target.wasEdited) unmarkTurnEdited(pending.owner, target.abs)
+          section?.invalidate(pending.targets.map((target) => target.abs), pending.owner)
+        }
         patchRollbacks.delete(execution)
       }
       const offEnded = ctx.on('session/event', (...args: unknown[]) => {
@@ -247,7 +253,7 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
             for (const change of changes) {
               const abs = path.resolve(root!, change.file)
               if (isLinterConfigBasename(basenameOf(abs))) invalidateProbes()
-              if (patch && change.attribution === 'tool-target') {
+              if (patch && change.attribution === 'tool-target' && change.operation !== 'deleted') {
                 // Preserve execute-time visibility of verified targets:
                 // mark tentatively now (recording prior membership) and
                 // revoke on an authoritative tools/result failure.
@@ -309,12 +315,11 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
         const displayPath = target?.displayPath
         if (process.env.DSH_LINT_DEBUG === '1') console.log('[dsh-lint-loop][debug] fs/observed', observation?.kind, displayPath)
         const observed = finishObservedMutation(target, actor)
-        // Patch-candidate observations during dispatch still feed the
-        // section/dirty tracking, but must not mark files edited; the
-        // authoritative patch result decides turn-edited membership.
+        // Patch-candidate observations during dispatch still feed dirty
+        // tracking and probe invalidation, but must neither mark files edited
+        // nor publish prompt deltas before attribution is verified.
         if (observed?.suppressed) {
           if (displayPath && isLinterConfigBasename(basenameOf(displayPath))) invalidateProbes()
-          section?.handleObserved(observed.abs, observed.owner)
           markDirty(observed.abs, observed.owner)
           return
         }

@@ -170,7 +170,7 @@ function append(state: State, changes: ChangeEvidence[]): void {
   if (changes.length > remaining) state.reasons.add('change evidence event budget exceeded')
   if (state.reasons.size > 100) state.reasons = new Set([...state.reasons].slice(0, 99).concat('reason budget exceeded'))
 }
-export interface ExecutionCheckpoint { root: string; state: State; before: Snapshot; tool: string; target?: string; targets?: string[]; changes?: ChangeEvidence[]; commitInvalid?: boolean; commit?: { before: string | null; after: string }; patchCommits?: Map<string, { before: string | null; after: string | null }>; patchDeclaredTargets?: readonly string[] | null; emptyPatch?: boolean }
+export interface ExecutionCheckpoint { root: string; state: State; before: Snapshot; tool: string; target?: string; targets?: string[]; changes?: ChangeEvidence[]; commitInvalid?: boolean; commit?: { before: string | null; after: string }; patch?: boolean; patchCommits?: Map<string, { before: string | null; after: string | null }>; patchDeclaredTargets?: readonly string[] | null; emptyPatch?: boolean }
 export function finalizeCheckpoint(checkpoint: ExecutionCheckpoint, result: unknown): void {
   if (result && typeof result === 'object' && (result as { isError?: boolean }).isError) {
     for (const change of checkpoint.changes ?? []) { if (change.outcome !== 'cancelled') change.outcome = 'failure'; change.attribution = 'unattributed' }
@@ -314,7 +314,7 @@ export async function beginCheckpoint(root: string, owner: BaselineOwner | undef
   }
   // A general executable may write outside the root, excluded trees or continue in background.
   if (!['edit', 'write', 'read', 'read_image'].includes(tool) && !options?.patch) state.reasons.add('general execution has no confined filesystem mutation contract')
-  return { root, state, before, tool, target: target && toRelative(path.resolve(target), root), patchDeclaredTargets: options?.patchDeclaredTargets }
+  return { root, state, before, tool, target: target && toRelative(path.resolve(target), root), patch: options?.patch, patchDeclaredTargets: options?.patchDeclaredTargets }
 }
 export async function endCheckpoint(checkpoint: ExecutionCheckpoint, outcome: ChangeEvidence['outcome']): Promise<ChangeEvidence[]> {
   const { state, root, before, target, tool } = checkpoint
@@ -352,12 +352,15 @@ export async function endCheckpoint(checkpoint: ExecutionCheckpoint, outcome: Ch
       checkpoint.commitInvalid = true
       state.reasons.add('canonical empty apply_patch commit disagrees with execution checkpoints; possible concurrent writer')
     }
-  } else if (tool === 'apply_patch' && Array.isArray(checkpoint.patchDeclaredTargets) && checkpoint.patchDeclaredTargets.length === 0 && !checkpoint.commitInvalid) {
-    // A declared-empty patch that never produced a validated empty commit
-    // (tool error, throw, or cancellation before confirm) fails closed
-    // even when the window shows no filesystem change.
+  } else if ((checkpoint.patch || tool === 'apply_patch') && !checkpoint.patchCommits && !checkpoint.commitInvalid) {
+    // Any apply_patch that exits without validated commit evidence (tool
+    // error, throw, cancellation, or malformed input before confirm) must fail
+    // closed even when the in-root window shows no filesystem change.
     checkpoint.commitInvalid = true
-    state.reasons.add('apply_patch commit contains no operations; attribution unavailable')
+    const declaredEmpty = Array.isArray(checkpoint.patchDeclaredTargets) && checkpoint.patchDeclaredTargets.length === 0
+    state.reasons.add(declaredEmpty
+      ? 'apply_patch commit contains no operations; attribution unavailable'
+      : 'apply_patch exited without validated commit evidence; attribution unavailable')
   }
   const changes = snapshotChanges(before, after).map((change): ChangeEvidence => ({ ...change, tool, outcome,
     attribution: outcome === 'success' && !checkpoint.commitInvalid && !state.reasons.has('overlapping execution windows; attribution unavailable')

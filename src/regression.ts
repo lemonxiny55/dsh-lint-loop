@@ -61,8 +61,8 @@ export function endPatchTracking(actor: object): void {
 }
 
 function isPatchCandidate(actor: unknown, owner: BaselineOwner | undefined, absPath: string): boolean {
+  if (actor && typeof actor === 'object' && patchTrackingByActor.has(actor)) return true
   const file = candidateKey(absPath)
-  if (actor && typeof actor === 'object' && patchTrackingByActor.get(actor)?.candidates.has(file)) return true
   return (patchCandidateCounts.get(patchOwnerKey(owner))?.get(file) ?? 0) > 0
 }
 

@@ -15,7 +15,7 @@ import { getConfig } from './config.js'
 import { capFindings, matchFindings, sortFindings, type Finding } from './findings.js'
 import { linterFamilyForExt, extOf } from './linters.js'
 import { managerForRoot } from './manager.js'
-import { findRepoRoot, resolveFileInRoot } from './workspace.js'
+import { findRepoRoot, normalizeDrive, resolveFileInRoot } from './workspace.js'
 
 const TOP_N = 5
 
@@ -29,15 +29,18 @@ export interface LintSection {
   text: () => string
   /** Queue a file (from an fs/observed event). Synchronous, never throws. */
   handleObserved: (displayPath: string | undefined, owner?: BaselineOwner) => void
+  /** Drop queued or cached feedback for revoked or unverified observations. */
+  invalidate: (displayPaths: readonly string[], owner?: BaselineOwner) => void
   dispose: () => void
 }
 
 export function createLintSection(): LintSection {
-  let cached: { at: number; text: string } = { at: 0, text: '' }
+  let cached: { at: number; text: string; entries: Array<{ abs: string; owner?: BaselineOwner }> } = { at: 0, text: '', entries: [] }
   let pending: Array<{ displayPath: string; owner?: BaselineOwner }> = []
   let lastCurrent: Array<{ abs: string; owner?: BaselineOwner; findings: Finding[] }> = []
   let timer: NodeJS.Timeout | null = null
   let inFlight = false
+  let refreshGeneration = 0
   let disposed = false
 
   function schedule(): void {
@@ -52,6 +55,7 @@ export function createLintSection(): LintSection {
   async function refresh(): Promise<void> {
     if (inFlight || disposed) return
     inFlight = true
+    const generation = refreshGeneration
     const files = [...pending]
     pending = []
     try {
@@ -70,6 +74,8 @@ export function createLintSection(): LintSection {
       }
 
       const fresh: Finding[] = []
+      const nextCurrent: Array<{ abs: string; owner?: BaselineOwner; findings: Finding[] }> = []
+      const freshEntries: Array<{ abs: string; owner?: BaselineOwner }> = []
       for (const [root, absPaths] of byRoot) {
         const manager = managerForRoot(root)
         for (const { displayPath, owner } of files) {
@@ -77,6 +83,7 @@ export function createLintSection(): LintSection {
           if (abs && !hasBaseline(owner, abs)) ensureBaseline(owner, abs, manager.findingsFor(abs))
         }
         const results = await manager.lintMany(absPaths)
+        if (disposed || generation !== refreshGeneration) return
         for (const { displayPath, owner } of files) {
           const abs = resolveFileInRootSync(root, displayPath)
           if (!abs) continue
@@ -85,21 +92,27 @@ export function createLintSection(): LintSection {
           const candidates = owner !== undefined && !hasAuthoritativeBaseline(owner, abs) ? [] : [...delta.introduced, ...delta.changed]
           const previousCurrent = lastCurrent.find((entry) => entry.abs === abs && entry.owner === owner)?.findings ?? []
           const repeated = new Set(matchFindings(previousCurrent, candidates).matches.map((match) => match.current))
+          let addedForFile = false
           for (const [index, finding] of candidates.entries()) {
             if (repeated.has(index)) continue
             if (finding.severity !== getConfig().sectionSeverity) continue
             fresh.push(finding)
+            addedForFile = true
           }
-          lastCurrent = [
-            ...lastCurrent.filter((entry) => !(entry.abs === abs && entry.owner === owner)),
-            { abs, owner, findings: [...findings] },
-          ]
+          if (addedForFile) freshEntries.push({ abs, owner })
+          nextCurrent.push({ abs, owner, findings: [...findings] })
         }
       }
-      if (disposed) return
+      if (disposed || generation !== refreshGeneration) return
+      for (const entry of nextCurrent) {
+        lastCurrent = [
+          ...lastCurrent.filter((existing) => !(existing.abs === entry.abs && existing.owner === entry.owner)),
+          entry,
+        ]
+      }
       // Empty delta (clean edit, or a read-only observation) clears the
       // section — stale news about older edits must not linger.
-      cached = { at: Date.now(), text: renderDelta(fresh) }
+      cached = { at: Date.now(), text: renderDelta(fresh), entries: freshEntries }
     } catch {
       // Never let a refresh failure reach the event emitter or the prompt.
     } finally {
@@ -145,12 +158,32 @@ export function createLintSection(): LintSection {
         // fs/observed listeners must be infallible — a throw here would fail the tool call.
       }
     },
+    invalidate: (displayPaths, owner) => {
+      try {
+        if (disposed || displayPaths.length === 0) return
+        refreshGeneration++
+        const revoked = new Set(displayPaths.map((entry) => normalizeDrive(path.resolve(entry))))
+        pending = pending.filter((entry) => !(entry.owner === owner && revoked.has(normalizeDrive(path.resolve(entry.displayPath)))))
+        lastCurrent = lastCurrent.filter((entry) => !(entry.owner === owner && revoked.has(normalizeDrive(path.resolve(entry.abs)))))
+        if (cached.entries.some((entry) => entry.owner === owner && revoked.has(normalizeDrive(path.resolve(entry.abs))))) {
+          cached = { at: 0, text: '', entries: [] }
+        }
+        if (pending.length === 0 && timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+      } catch {
+        // Result rollback hooks must never throw.
+      }
+    },
     dispose: () => {
       disposed = true
+      refreshGeneration++
       if (timer) {
         clearTimeout(timer)
         timer = null
       }
+      cached = { at: 0, text: '', entries: [] }
       pending = []
       lastCurrent = []
     },

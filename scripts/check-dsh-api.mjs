@@ -8,7 +8,7 @@ const dir = path.resolve('.cache/api-check')
 await mkdir(dir, { recursive: true })
 const types = path.join(runtime, 'node_modules/@deepseek-ai/dsh-tools/lib/types')
 const config = { extends: path.resolve('tsconfig.json'), include: [path.resolve('src/**/*.ts').replaceAll('\\', '/')], compilerOptions: { paths: {
-  '@deepseek-ai/dsh-tools': [path.join(types, 'index.d.ts')], '@deepseek-ai/dsh-tools/presentation': [path.join(types, 'presentation.d.ts')],
+  '@deepseek-ai/dsh-tools': [path.join(types, 'index.d.ts')],
 } } }
 await writeFile(path.join(dir, 'tsconfig.json'), JSON.stringify(config))
 const run = spawnSync(process.execPath, ['node_modules/typescript/bin/tsc', '--noEmit', '-p', path.join(dir, 'tsconfig.json')], { encoding: 'utf8', windowsHide: true })

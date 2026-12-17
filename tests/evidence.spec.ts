@@ -1,5 +1,6 @@
 import path from 'node:path'
-import { access, chmod, mkdir, readFile, rename, rm, symlink } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { apply } from '../src/index.js'
@@ -34,15 +35,22 @@ async function fixture(git = true) {
   applyConfig({ linterPath: { eslint: fakeLinterPath() } })
   return { repo, file, actor, owner: ownerFromActor(actor)! }
 }
-function mount() {
+function mount(options: { autoInject?: boolean; settleMs?: number } = {}) {
   const listeners = new Map<string, (...args: unknown[]) => unknown>()
   let dispose: (() => void) | undefined
+  let getSectionText = () => ''
   apply({
     effect(fn) { dispose = fn() || undefined }, tools: { register() { return () => {} } },
-    systemPrompt: { section() { return () => {} } },
+    systemPrompt: {
+      section(registered) {
+        const text = registered.text
+        getSectionText = typeof text === 'function' ? () => text(undefined) : () => text
+        return () => {}
+      },
+    },
     on(name, listener) { listeners.set(name, listener); return () => {} },
-  }, { autoInject: false, linterPath: { eslint: fakeLinterPath() } })
-  return { execute: listeners.get('tools/execute')!, result: listeners.get('tools/result')!, observed: listeners.get('fs/observed')!, editIntent: listeners.get('fs/edit-intent')!, dispose: () => dispose?.() }
+  }, { autoInject: options.autoInject ?? false, ...(options.settleMs === undefined ? {} : { settleMs: options.settleMs }), linterPath: { eslint: fakeLinterPath() } })
+  return { execute: listeners.get('tools/execute')!, result: listeners.get('tools/result')!, observed: listeners.get('fs/observed')!, editIntent: listeners.get('fs/edit-intent')!, sectionText: () => getSectionText(), dispose: () => dispose?.() }
 }
 async function edit(f: Awaited<ReturnType<typeof fixture>>, content = 'export const a = 2\n// lint: error old historical debt\n') {
   await prepareMutation(f.file, f.actor)
@@ -401,6 +409,7 @@ describe('bounded read-only evidence', () => {
       const deleted = await auditCoverage(f.repo.root, f.owner)
       expect(deleted.status).toBe('complete')
       expect(deleted.changes.at(-1)).toMatchObject({ file: 'src/remove.ts', operation: 'deleted', attribution: 'tool-target', tool: 'apply_patch', outcome: 'success' })
+      expect(turnEditedFiles(f.owner)).toEqual([destination])
     } finally { mounted.dispose() }
   })
   it('establishes an authoritative empty baseline before a fully committed apply_patch addition', async () => {
@@ -1183,6 +1192,137 @@ describe('canonical empty apply_patch commits', () => {
       expect(coverage.reasons.join(' ')).toContain('overlapping execution windows; attribution unavailable')
       expect(coverage.changes).toEqual([])
       expect(turnEditedFiles(f.owner)).toEqual([])
+    } finally { mounted.dispose() }
+  })
+})
+
+describe('apply_patch fail-closed exits and prompt delta gating', () => {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  it('invalidates coverage when a nonempty apply_patch fails or aborts without in-root diffs', async () => {
+    const f = await fixture(), mounted = mount()
+    const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-lint-outside-'))
+    const outsideFile = path.join(outsideDir, 'outside.ts')
+    try {
+      await edit(f)
+      const controller = new AbortController()
+      const execution = {
+        ...f.actor,
+        signal: controller.signal,
+        name: 'apply_patch',
+        arguments: { input: `*** Begin Patch\n*** Add File: ${outsideFile}\n+export const x = 1\n*** End Patch` },
+      }
+      await mounted.execute(execution, async () => {
+        await writeFile(outsideFile, 'export const x = 1\n')
+        controller.abort()
+        return { isError: true, content: [] }
+      })
+      const receipt = await verifyQuality(f.repo.root, f.owner)
+      expect(receipt.finalVerdict).toBe('incomplete')
+      expect(receipt.evidenceCoverage.status).toBe('incomplete')
+      expect(receipt.evidenceCoverage.reasons.join(' ')).toContain('apply_patch exited without validated commit evidence')
+    } finally {
+      mounted.dispose()
+      await rm(outsideDir, { recursive: true, force: true })
+    }
+  })
+
+  it('invalidates coverage when a nonempty or malformed apply_patch throws or errors without disk changes', async () => {
+    const f1 = await fixture(), m1 = mount()
+    try {
+      const throwing = { ...f1.actor, name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-export const a = 1\n+export const a = 2\n*** End Patch' } }
+      await expect(m1.execute(throwing, async () => { throw new Error('patch aborted') })).rejects.toThrow('patch aborted')
+      const coverage = await auditCoverage(f1.repo.root, f1.owner)
+      expect(coverage.status).toBe('incomplete')
+      expect(coverage.reasons.join(' ')).toContain('apply_patch exited without validated commit evidence')
+    } finally { m1.dispose() }
+
+    const f2 = await fixture(), m2 = mount()
+    try {
+      const malformed = { ...f2.actor, name: 'apply_patch', arguments: { input: 'not a patch' } }
+      await m2.execute(malformed, async () => ({ isError: true, content: [] }))
+      const coverage = await auditCoverage(f2.repo.root, f2.owner)
+      expect(coverage.status).toBe('incomplete')
+      expect(coverage.reasons.join(' ')).toContain('apply_patch exited without validated commit evidence')
+    } finally { m2.dispose() }
+  })
+
+  it('does not publish section prompt deltas from suppressed fs/observed when patch attribution fails', async () => {
+    const f = await fixture(), mounted = mount({ autoInject: true, settleMs: 10 })
+    try {
+      const before = await readFile(f.file, 'utf8')
+      const patchAfter = 'export const a = 2\n// lint: error old historical debt\n'
+      const externalAfter = 'export const a = 3\n// lint: error old historical debt\n// lint: error external-rule concurrent writer error\n'
+      const execution = { ...f.actor, name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-export const a = 1\n+export const a = 2\n*** End Patch' } }
+      await mounted.execute(execution, async () => {
+        await f.repo.write('src/a.ts', externalAfter)
+        mounted.observed({ displayPath: f.file }, { kind: 'present' }, execution)
+        return patchResult([{ path: f.file, changes: [{ path: f.file, before, after: patchAfter }] }])
+      })
+      mounted.result(execution, { isError: false })
+      await wait(120)
+      const coverage = await auditCoverage(f.repo.root, f.owner)
+      expect(coverage.status).toBe('incomplete')
+      expect(turnEditedFiles(f.owner)).toEqual([])
+      expect(mounted.sectionText()).not.toContain('introduced')
+      expect(mounted.sectionText()).not.toContain('external-rule')
+    } finally { mounted.dispose() }
+  })
+
+  it('publishes section prompt deltas for verified apply_patch and revokes them on authoritative tools/result failure', async () => {
+    const f = await fixture(), mounted = mount({ autoInject: true, settleMs: 10 })
+    try {
+      const before = await readFile(f.file, 'utf8')
+      const after = 'export const a = 2\n// lint: error old historical debt\n// lint: error patch-rule introduced by patch\n'
+      const execution = { ...f.actor, name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-export const a = 1\n+export const a = 2\n*** End Patch' } }
+      await mounted.execute(execution, async () => {
+        await f.repo.write('src/a.ts', after)
+        mounted.observed({ displayPath: f.file }, { kind: 'present' }, execution)
+        return patchResult([{ path: f.file, changes: [{ path: f.file, before, after }] }])
+      })
+      for (let attempt = 0; attempt < 40 && !mounted.sectionText().includes('patch-rule'); attempt++) await wait(25)
+      expect(mounted.sectionText()).toContain('introduced by your last edit')
+      expect(mounted.sectionText()).toContain('patch-rule')
+
+      mounted.result(execution, { isError: true })
+      await wait(60)
+      expect(turnEditedFiles(f.owner)).toEqual([])
+      expect(mounted.sectionText()).not.toContain('patch-rule')
+      expect(mounted.sectionText()).not.toContain('introduced by your last edit')
+    } finally { mounted.dispose() }
+  })
+
+  it('cancels queued section feedback when authoritative tools/result fails before settle', async () => {
+    const f = await fixture(), mounted = mount({ autoInject: true, settleMs: 80 })
+    try {
+      const before = await readFile(f.file, 'utf8')
+      const after = 'export const a = 2\n// lint: error old historical debt\n// lint: error queued-rule should be cancelled\n'
+      const execution = { ...f.actor, name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-export const a = 1\n+export const a = 2\n*** End Patch' } }
+      await mounted.execute(execution, async () => {
+        await f.repo.write('src/a.ts', after)
+        return patchResult([{ path: f.file, changes: [{ path: f.file, before, after }] }])
+      })
+      mounted.result(execution, { isError: true })
+      await wait(160)
+      expect(turnEditedFiles(f.owner)).toEqual([])
+      expect(mounted.sectionText()).not.toContain('queued-rule')
+    } finally { mounted.dispose() }
+  })
+
+  it('treats active apply_patch actors as patch-owned even when a target missed pre-parsed candidates', async () => {
+    const f = await fixture(), mounted = mount({ autoInject: true, settleMs: 10 })
+    try {
+      const execution = { ...f.actor, name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: ~/unexpanded/src/a.ts\n@@\n-export const a = 1\n+export const a = 2\n*** End Patch' } }
+      await mounted.execute(execution, async () => {
+        await mounted.editIntent({ displayPath: f.file }, execution, () => undefined)
+        await f.repo.write('src/a.ts', 'export const a = 2\n// lint: error old historical debt\n// lint: error tilde-rule unverified\n')
+        mounted.observed({ displayPath: f.file }, { kind: 'present' }, execution)
+        return { isError: true, content: [] }
+      })
+      await wait(120)
+      expect(turnEditedFiles(f.owner)).toEqual([])
+      expect(mounted.sectionText()).not.toContain('tilde-rule')
+      expect((await auditCoverage(f.repo.root, f.owner)).status).toBe('incomplete')
     } finally { mounted.dispose() }
   })
 })

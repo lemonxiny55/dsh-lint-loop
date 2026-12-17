@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **fix(evidence):** trace verified native `apply_patch` commits by capturing authoritative
+  pre-edit lint baselines for patch targets, validating canonical operation metadata,
+  `affectedPaths`, and before/after bytes against workspace checkpoints, admitting genuinely
+  empty canonical patches without poisoning coverage, and revoking provisional attribution and
+  prompt feedback when an authoritative `tools/result` fails.
 - **fix(compat):** admit the DSH 0.3 host line by adding `>=0.3.0-0 <0.4.0-0` to the
   `@deepseek-ai/dsh-tools` peer range while preserving the existing 0.1 and 0.2 clauses.
   The 0.3.0 loader rejects the previous range because `0.3.0-rc.2` falls outside `<0.3.0-0`.
