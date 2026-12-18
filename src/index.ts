@@ -82,7 +82,7 @@ export { verifyQuality, qualityReceipt, prepareQualityBaseline, type QualityRece
 export { discoverQualityPlan, selectImpactedTests, staticImpactProvider, type ImpactProvider, type TestSelection } from './quality-plan.js'
 
 import { applyConfig, getConfig, type PluginConfig } from './config.js'
-import { ownerFromActor } from './baseline.js'
+import { hasTurnEdited, markTurnEdited, ownerFromActor, unmarkTurnEdited, type BaselineOwner } from './baseline.js'
 import { invalidateProbes, isLinterConfigBasename } from './detect.js'
 import { clearFrameCache } from './frames.js'
 import { clearGateState, handleTurnEnded, handleTurnStopping, markDirty, type TurnStoppingPayload } from './gate.js'
@@ -91,16 +91,22 @@ import { createLintSection } from './section.js'
 import { tools } from './tools.js'
 import { disposeQuality } from './quality.js'
 import { prepareQualityBaseline } from './quality.js'
-import { beginCheckpoint, endCheckpoint, confirmToolCommit, finalizeCheckpoint, type ExecutionCheckpoint } from './evidence.js'
+import { beginCheckpoint, endCheckpoint, confirmPatchCommit, confirmToolCommit, finalizeCheckpoint, type ExecutionCheckpoint } from './evidence.js'
 import { findWorkspaceRoot } from './workspace.js'
 import path from 'node:path'
 import {
+  beginPatchTracking,
   cancelToolMutation,
   actorCwd,
   bindActorCwd,
+  endPatchTracking,
   endMutationDispatch,
   finishObservedMutation,
+  patchDeclaredTargets,
+  patchTargetPaths,
+  prepareIntentMutation,
   prepareMutation,
+  preparePatchBaseline,
   recordSuccessfulToolMutation,
 } from './regression.js'
 
@@ -134,6 +140,24 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
 
     if (typeof ctx.on === 'function') {
       const executions = new WeakMap<object, ExecutionCheckpoint>()
+      const directRollbacks = new WeakMap<object, { owner: BaselineOwner | undefined; abs: string; wasEdited: boolean }>()
+      const patchRollbacks = new WeakMap<object, { owner: BaselineOwner | undefined; targets: Array<{ abs: string; wasEdited: boolean }> }>()
+      const rollbackDirect = (execution: object): void => {
+        const pending = directRollbacks.get(execution)
+        if (pending) {
+          if (!pending.wasEdited) unmarkTurnEdited(pending.owner, pending.abs)
+          section?.invalidate([pending.abs], pending.owner)
+        }
+        directRollbacks.delete(execution)
+      }
+      const rollbackPatch = (execution: object): void => {
+        const pending = patchRollbacks.get(execution)
+        if (pending) {
+          for (const target of pending.targets) if (!target.wasEdited) unmarkTurnEdited(pending.owner, target.abs)
+          section?.invalidate(pending.targets.map((target) => target.abs), pending.owner)
+        }
+        patchRollbacks.delete(execution)
+      }
       const offEnded = ctx.on('session/event', (...args: unknown[]) => {
         const session = args[0]
         const event = args[1] as { type?: string } | undefined
@@ -152,7 +176,7 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
         if (session && workingDirectory) bindActorCwd(execution, workingDirectory.get(session))
         if (!execution.name || /^(?:quality_|lint_)/.test(execution.name)) return (next as () => unknown)()
         const callArgs = execution.arguments && typeof execution.arguments === 'object'
-          ? execution.arguments as { file_path?: unknown; file?: unknown }
+          ? execution.arguments as { file_path?: unknown; file?: unknown; input?: unknown }
           : undefined
         const filePath = typeof callArgs?.file_path === 'string'
           ? callArgs.file_path
@@ -160,13 +184,31 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
             ? callArgs.file
             : undefined
         const direct = execution.name === 'edit' || execution.name === 'write'
+        const patch = execution.name === 'apply_patch'
+        const patchPaths = patch ? patchTargetPaths(callArgs?.input) : []
+        const declaredPatchTargets = patch ? patchDeclaredTargets(callArgs?.input) : undefined
         const cwd = actorCwd(execution)
         const root = cwd ? await findWorkspaceRoot(cwd) : undefined
         // Preserve v0.6 direct-tool semantics. Broader observations never enter repair scope.
         if (direct && filePath) await prepareMutation(filePath, execution, true).catch(() => undefined)
         else if (root) await prepareQualityBaseline(root, ownerFromActor(execution), execution.signal).catch(() => undefined)
+        // A patch can change several files before its result arrives; capture
+        // authoritative baselines for every candidate without registering
+        // pending mutations that later observations could claim as edits.
+        if (patch && root) {
+          const candidates: string[] = []
+          for (const target of patchPaths) {
+            const abs = await preparePatchBaseline(target, execution).catch(() => null)
+            if (abs) candidates.push(abs)
+          }
+          beginPatchTracking(execution, ownerFromActor(execution), candidates)
+        }
+        if (direct && filePath) {
+          const owner = ownerFromActor(execution), abs = path.resolve(cwd ?? process.cwd(), filePath)
+          directRollbacks.set(execution, { owner, abs, wasEdited: hasTurnEdited(owner, abs) })
+        }
         const checkpoint = root ? await beginCheckpoint(root, ownerFromActor(execution), execution.name,
-          direct && filePath ? path.resolve(cwd!, filePath) : undefined, execution.signal).catch(() => undefined) : undefined
+          direct && filePath ? path.resolve(cwd!, filePath) : undefined, execution.signal, patch ? { patch: true, patchDeclaredTargets: declaredPatchTargets } : undefined).catch(() => undefined) : undefined
         if (checkpoint) executions.set(execution, checkpoint)
         let outcome: 'success' | 'failure' | 'cancelled' = 'failure'
 
@@ -178,6 +220,8 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
             && (result as { isError?: unknown }).isError === true
           if (isError) {
             if (direct) await cancelToolMutation(filePath, execution).catch(() => undefined)
+            if (patch) for (const target of patchPaths) await cancelToolMutation(target, execution).catch(() => undefined)
+            rollbackDirect(execution)
             return result
           }
           outcome = 'success'
@@ -187,6 +231,7 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
             else if (value?.timedOut === true || typeof value?.signal === 'string' || typeof value?.exitCode === 'number' && value.exitCode !== 0) outcome = 'failure'
           }
           if (direct && checkpoint) confirmToolCommit(checkpoint, result)
+          if (patch && checkpoint) confirmPatchCommit(checkpoint, result)
           const mutation = direct ? await recordSuccessfulToolMutation(filePath, execution).catch(() => null) : null
           if (mutation) {
             if (isLinterConfigBasename(basenameOf(mutation.abs))) invalidateProbes()
@@ -196,16 +241,30 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
           return result
         } catch (error) {
           if (direct) await cancelToolMutation(filePath, execution).catch(() => undefined)
+          if (patch) for (const target of patchPaths) await cancelToolMutation(target, execution).catch(() => undefined)
+          rollbackDirect(execution)
           throw error
         } finally {
           endMutationDispatch(execution)
+          endPatchTracking(execution)
           if (checkpoint) {
             const changes = await endCheckpoint(checkpoint, execution.signal?.aborted ? 'cancelled' : outcome).catch(() => [])
+            const provisionalPatchTargets: Array<{ abs: string; wasEdited: boolean }> = []
             for (const change of changes) {
               const abs = path.resolve(root!, change.file)
               if (isLinterConfigBasename(basenameOf(abs))) invalidateProbes()
+              if (patch && change.attribution === 'tool-target' && change.operation !== 'deleted') {
+                // Preserve execute-time visibility of verified targets:
+                // mark tentatively now (recording prior membership) and
+                // revoke on an authoritative tools/result failure.
+                const owner = ownerFromActor(execution)
+                provisionalPatchTargets.push({ abs, wasEdited: hasTurnEdited(owner, abs) })
+                markTurnEdited(owner, abs)
+                section?.handleObserved(abs, owner)
+              }
               markDirty(abs, ownerFromActor(execution))
             }
+            if (provisionalPatchTargets.length) patchRollbacks.set(execution, { owner: ownerFromActor(execution), targets: provisionalPatchTargets })
           }
         }
       }
@@ -217,6 +276,16 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
         const checkpoint = executions.get(execution)
         if (checkpoint) finalizeCheckpoint(checkpoint, args[1])
         executions.delete(execution)
+        const failed = !!args[1] && typeof args[1] === 'object' && (args[1] as { isError?: unknown }).isError === true
+        if (failed) {
+          // An authoritative failure revokes repair eligibility recorded at
+          // dispatch time unless the file was already edited this turn.
+          rollbackDirect(execution)
+          rollbackPatch(execution)
+          return
+        }
+        directRollbacks.delete(execution)
+        patchRollbacks.delete(execution)
       }) as (() => void) | undefined
       if (offToolResult) disposers.push(offToolResult)
 
@@ -226,7 +295,7 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
         const next = args[2]
         // Compatibility path for older integrations where this listener owns
         // the fs intent slot. Current DSH policies may short-circuit it.
-        return prepareMutation(target?.displayPath, actor)
+        return prepareIntentMutation(target?.displayPath, actor)
           .catch(() => undefined)
           .then(() => typeof next === 'function' ? (next as () => unknown)() : undefined)
       }
@@ -246,6 +315,14 @@ export function apply(ctx: MinimalContext, pluginConfig?: PluginConfig) {
         const displayPath = target?.displayPath
         if (process.env.DSH_LINT_DEBUG === '1') console.log('[dsh-lint-loop][debug] fs/observed', observation?.kind, displayPath)
         const observed = finishObservedMutation(target, actor)
+        // Patch-candidate observations during dispatch still feed dirty
+        // tracking and probe invalidation, but must neither mark files edited
+        // nor publish prompt deltas before attribution is verified.
+        if (observed?.suppressed) {
+          if (displayPath && isLinterConfigBasename(basenameOf(displayPath))) invalidateProbes()
+          markDirty(observed.abs, observed.owner)
+          return
+        }
         // A target with an intent is a real write/edit. Undefined actor is the
         // compatibility path used by pre-0.4 harnesses and unit integrations.
         if (!observed?.mutation && actor !== undefined) return

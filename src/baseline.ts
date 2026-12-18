@@ -101,6 +101,19 @@ export function turnEditedFiles(owner: BaselineOwner | undefined): string[] {
   return [...(editedThisTurn.get(ownerKey(owner)) ?? [])]
 }
 
+export function hasTurnEdited(owner: BaselineOwner | undefined, absPath: string): boolean {
+  return editedThisTurn.get(ownerKey(owner))?.has(fileKey(absPath)) ?? false
+}
+
+/** Revoke turn-edited membership recorded for an unverified dispatch. */
+export function unmarkTurnEdited(owner: BaselineOwner | undefined, absPath: string): void {
+  const key = ownerKey(owner)
+  const files = editedThisTurn.get(key)
+  if (!files) return
+  files.delete(fileKey(absPath))
+  if (files.size === 0) editedThisTurn.delete(key)
+}
+
 /** Capture once per owner/file; later edits in the same turn keep the original baseline. */
 export function ensureBaseline(
   owner: BaselineOwner | undefined,
