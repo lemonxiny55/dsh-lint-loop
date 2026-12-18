@@ -35,8 +35,9 @@ export interface LintSection {
 }
 
 export function createLintSection(): LintSection {
-  let cached: { at: number; text: string; entries: Array<{ abs: string; owner?: BaselineOwner }> } = { at: 0, text: '', entries: [] }
+  let cached: { at: number; text: string; entries: Array<{ abs: string; owner?: BaselineOwner; findings: Finding[] }> } = { at: 0, text: '', entries: [] }
   let pending: Array<{ displayPath: string; owner?: BaselineOwner }> = []
+  let inFlightFiles: Array<{ displayPath: string; owner?: BaselineOwner }> = []
   let lastCurrent: Array<{ abs: string; owner?: BaselineOwner; findings: Finding[] }> = []
   let timer: NodeJS.Timeout | null = null
   let inFlight = false
@@ -57,6 +58,7 @@ export function createLintSection(): LintSection {
     inFlight = true
     const generation = refreshGeneration
     const files = [...pending]
+    inFlightFiles = files
     pending = []
     try {
       // Resolve each edited file to its workspace + absolute path, per root.
@@ -75,7 +77,7 @@ export function createLintSection(): LintSection {
 
       const fresh: Finding[] = []
       const nextCurrent: Array<{ abs: string; owner?: BaselineOwner; findings: Finding[] }> = []
-      const freshEntries: Array<{ abs: string; owner?: BaselineOwner }> = []
+      const freshEntries: Array<{ abs: string; owner?: BaselineOwner; findings: Finding[] }> = []
       for (const [root, absPaths] of byRoot) {
         const manager = managerForRoot(root)
         for (const { displayPath, owner } of files) {
@@ -92,14 +94,14 @@ export function createLintSection(): LintSection {
           const candidates = owner !== undefined && !hasAuthoritativeBaseline(owner, abs) ? [] : [...delta.introduced, ...delta.changed]
           const previousCurrent = lastCurrent.find((entry) => entry.abs === abs && entry.owner === owner)?.findings ?? []
           const repeated = new Set(matchFindings(previousCurrent, candidates).matches.map((match) => match.current))
-          let addedForFile = false
+          const fileFresh: Finding[] = []
           for (const [index, finding] of candidates.entries()) {
             if (repeated.has(index)) continue
             if (finding.severity !== getConfig().sectionSeverity) continue
             fresh.push(finding)
-            addedForFile = true
+            fileFresh.push(finding)
           }
-          if (addedForFile) freshEntries.push({ abs, owner })
+          if (fileFresh.length > 0) freshEntries.push({ abs, owner, findings: fileFresh })
           nextCurrent.push({ abs, owner, findings: [...findings] })
         }
       }
@@ -117,6 +119,7 @@ export function createLintSection(): LintSection {
       // Never let a refresh failure reach the event emitter or the prompt.
     } finally {
       inFlight = false
+      inFlightFiles = []
       if (!disposed && pending.length > 0) schedule()
     }
   }
@@ -163,10 +166,22 @@ export function createLintSection(): LintSection {
         if (disposed || displayPaths.length === 0) return
         refreshGeneration++
         const revoked = new Set(displayPaths.map((entry) => normalizeDrive(path.resolve(entry))))
-        pending = pending.filter((entry) => !(entry.owner === owner && revoked.has(normalizeDrive(path.resolve(entry.displayPath)))))
-        lastCurrent = lastCurrent.filter((entry) => !(entry.owner === owner && revoked.has(normalizeDrive(path.resolve(entry.abs)))))
-        if (cached.entries.some((entry) => entry.owner === owner && revoked.has(normalizeDrive(path.resolve(entry.abs))))) {
-          cached = { at: 0, text: '', entries: [] }
+        const isRevoked = (abs: string, entryOwner?: BaselineOwner) =>
+          entryOwner === owner && revoked.has(normalizeDrive(path.resolve(abs)))
+        pending = pending.filter((entry) => !isRevoked(entry.displayPath, entry.owner))
+        for (const entry of inFlightFiles) {
+          if (!isRevoked(entry.displayPath, entry.owner)
+            && !pending.some((queued) => queued.displayPath === entry.displayPath && queued.owner === entry.owner)) {
+            pending.push(entry)
+          }
+        }
+        lastCurrent = lastCurrent.filter((entry) => !isRevoked(entry.abs, entry.owner))
+        if (cached.entries.some((entry) => isRevoked(entry.abs, entry.owner))) {
+          const surviving = cached.entries.filter((entry) => !isRevoked(entry.abs, entry.owner))
+          const remainingFindings = surviving.flatMap((entry) => entry.findings)
+          cached = surviving.length > 0
+            ? { at: cached.at, text: renderDelta(remainingFindings), entries: surviving }
+            : { at: 0, text: '', entries: [] }
         }
         if (pending.length === 0 && timer) {
           clearTimeout(timer)
@@ -185,6 +200,7 @@ export function createLintSection(): LintSection {
       }
       cached = { at: 0, text: '', entries: [] }
       pending = []
+      inFlightFiles = []
       lastCurrent = []
     },
   }

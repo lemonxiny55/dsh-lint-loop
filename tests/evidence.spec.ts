@@ -4,7 +4,7 @@ import os from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { apply } from '../src/index.js'
-import { ownerFromActor, turnEditedFiles } from '../src/baseline.js'
+import { ensureBaseline, ownerFromActor, turnEditedFiles } from '../src/baseline.js'
 import { applyConfig } from '../src/config.js'
 import { auditCoverage, beginCheckpoint, confirmPatchCommit, endCheckpoint, snapshotWorkspace, snapshotChanges, snapshotDigest } from '../src/evidence.js'
 import * as evidence from '../src/evidence.js'
@@ -14,6 +14,7 @@ import { currentQualityReceipt, prepareQualityBaseline, qualityReceipt, verifyQu
 import { staticImpactProvider } from '../src/quality-plan.js'
 import { beginPatchTracking, endPatchTracking, finishObservedMutation, patchTargetPaths, prepareMutation, recordSuccessfulToolMutation } from '../src/regression.js'
 import { repairStatus, repairTurn } from '../src/repair.js'
+import { createLintSection } from '../src/section.js'
 import { runProcess } from '../src/runner.js'
 import { tools } from '../src/tools.js'
 import { fakeLinterPath, makeFixtureRepo } from './helpers/fixtures.js'
@@ -1324,5 +1325,71 @@ describe('apply_patch fail-closed exits and prompt delta gating', () => {
       expect(mounted.sectionText()).not.toContain('tilde-rule')
       expect((await auditCoverage(f.repo.root, f.owner)).status).toBe('incomplete')
     } finally { mounted.dispose() }
+  })
+
+  it('excludes verified deleted and move-source paths from per-file lint while retaining change evidence', async () => {
+    const f = await fixture(), mounted = mount()
+    try {
+      const source = await f.repo.write('src/old.ts', 'export const oldName = 1\n')
+      const removed = await f.repo.write('src/remove.ts', 'export const removeMe = 1\n')
+      const beforeMove = await readFile(source, 'utf8')
+      const beforeDelete = await readFile(removed, 'utf8')
+      const destination = path.join(f.repo.root, 'src/moved.ts')
+      const afterMove = 'export const movedName = 1\n'
+
+      const moveExec = { ...f.actor, name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: src/old.ts\n*** Move to: src/moved.ts\n@@\n-export const oldName = 1\n+export const movedName = 1\n*** End Patch' } }
+      await mounted.execute(moveExec, async () => {
+        await f.repo.write('src/moved.ts', afterMove)
+        await rm(source)
+        return patchResult([{ kind: 'move', path: source, destination, changes: [{ path: destination, before: null, after: afterMove }, { path: source, before: beforeMove, after: null }] }])
+      })
+      mounted.result(moveExec, { isError: false })
+
+      const deleteExec = { ...f.actor, name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Delete File: src/remove.ts\n*** End Patch' } }
+      await mounted.execute(deleteExec, async () => {
+        await rm(removed)
+        return patchResult([{ kind: 'delete', path: removed, changes: [{ path: removed, before: beforeDelete, after: null }] }])
+      })
+      mounted.result(deleteExec, { isError: false })
+
+      const receipt = await verifyQuality(f.repo.root, f.owner)
+      expect(receipt.finalVerdict).toBe('clean')
+      expect(receipt.lint).toBe('clean')
+      expect(receipt.changedFiles).toEqual(['src/moved.ts', 'src/old.ts', 'src/remove.ts'])
+      expect(receipt.checksExecuted.filter((c) => c.kind === 'lint').map((c) => c.scope)).toEqual(['src/moved.ts'])
+      expect(receipt.evidenceCoverage.changes).toEqual(expect.arrayContaining([
+        expect.objectContaining({ file: 'src/moved.ts', operation: 'added', attribution: 'tool-target' }),
+        expect.objectContaining({ file: 'src/old.ts', operation: 'deleted', attribution: 'tool-target' }),
+        expect.objectContaining({ file: 'src/remove.ts', operation: 'deleted', attribution: 'tool-target' }),
+      ]))
+    } finally { mounted.dispose() }
+  })
+
+  it('preserves unrelated cached section diagnostics when revoking a different file', async () => {
+    const f = await fixture()
+    applyConfig({ autoInject: true, settleMs: 10, linterPath: { eslint: fakeLinterPath() } })
+    const section = createLintSection()
+    try {
+      const second = await f.repo.write('src/b.ts', 'export const b = 1\n')
+      ensureBaseline(f.owner, f.file, await managerForRoot(f.repo.root).lintFile(f.file), true)
+      ensureBaseline(f.owner, second, [], true)
+      await f.repo.write('src/a.ts', 'export const a = 2\n// lint: error old historical debt\n// lint: error rule-a revoked failure\n')
+      await f.repo.write('src/b.ts', 'export const b = 2\n// lint: error rule-b still valid\n')
+
+      // Queue both files in the same debounced batch so one shared cache entry holds both diagnostics.
+      section.handleObserved(f.file, f.owner)
+      section.handleObserved(second, f.owner)
+
+      for (let attempt = 0; attempt < 40 && !(section.text().includes('rule-a') && section.text().includes('rule-b')); attempt++) {
+        await wait(25)
+      }
+      expect(section.text()).toContain('rule-a')
+      expect(section.text()).toContain('rule-b')
+
+      section.invalidate([f.file], f.owner)
+      expect(section.text()).not.toContain('rule-a')
+      expect(section.text()).toContain('rule-b')
+      expect(section.text()).toContain('introduced by your last edit')
+    } finally { section.dispose() }
   })
 })

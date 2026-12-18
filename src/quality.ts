@@ -1,4 +1,5 @@
 /** Completion Lane: immutable pre-edit evidence, bounded checks and honest receipts. */
+import { lstat } from 'node:fs/promises'
 import path from 'node:path'
 import { classifyFindings, hasAuthoritativeBaseline, turnEditedFiles, type BaselineOwner } from './baseline.js'
 import { getConfig } from './config.js'
@@ -185,11 +186,18 @@ export async function verifyQuality(root: string, owner?: BaselineOwner, options
       if (snapshotDigest(validationStart) !== coverage.digest) {
         coverage.status = 'incomplete'; coverage.reasons.push('workspace changed between coverage audit and verification start')
       }
+      const deletedFiles = new Set(coverage.changes.filter((c) => c.operation === 'deleted').map((c) => c.file))
       for (const file of files) {
-        if (!linterFamilyForExt(extOf(file))) {
-          receipt.lint = 'incomplete'; receipt.reasons.push(`no supported lint coverage: ${toRelative(file, root)}`); continue
+        const rel = toRelative(file, root)
+        if (deletedFiles.has(rel) && !validationStart.files.has(rel)) {
+          let absent = false
+          try { await lstat(file) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') absent = true }
+          if (absent) continue
         }
-        const check: CheckEvidence = { id: `lint:${toRelative(file, root)}`, kind: 'lint', scope: toRelative(file, root), command: 'configured linter', args: [file], status: 'complete', issues: [], executed: [], elapsedMs: 0 }
+        if (!linterFamilyForExt(extOf(file))) {
+          receipt.lint = 'incomplete'; receipt.reasons.push(`no supported lint coverage: ${rel}`); continue
+        }
+        const check: CheckEvidence = { id: `lint:${rel}`, kind: 'lint', scope: rel, command: 'configured linter', args: [file], status: 'complete', issues: [], executed: [], elapsedMs: 0 }
         receipt.checksExecuted.push(check)
         const begin = Date.now()
         try {
