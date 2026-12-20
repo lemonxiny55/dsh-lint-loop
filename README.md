@@ -8,7 +8,7 @@
 
 Compare the agent's changes with evidence captured **before the first edit**. Keep historical failures visible, repair new lint regressions safely, and verify types and impacted tests before completion.
 
-**v0.7.0 — Evidence Integrity**
+**v0.7.1 — Evidence Integrity (DSH 0.3 Compatible)**
 English | [中文](README.zh.md)
 
 Bounded, read-only content checkpoints now cover shell/bash/pwsh, custom scripts,
@@ -26,7 +26,7 @@ is checked for staleness before the `quality_receipt` tool displays it.
 Install the released package:
 
 ```sh
-dsh plugin --profile web add dsh-lint-loop@0.7.0
+dsh plugin --profile web add dsh-lint-loop@0.7.1
 ```
 
 [Architecture, limits and experiments](docs/evidence-integrity.md) ·
@@ -92,7 +92,7 @@ There are at most two forced continuations and two autofix rounds per turn by de
 Install the npm package into your DSH profile:
 
 ```sh
-dsh plugin --profile web add dsh-lint-loop@0.7.0
+dsh plugin --profile web add dsh-lint-loop@0.7.1
 ```
 
 For local development:

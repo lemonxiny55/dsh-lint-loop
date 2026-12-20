@@ -1,4 +1,4 @@
-# dsh-lint-loop — v0.7.0 Evidence Integrity
+# dsh-lint-loop — v0.7.1 Evidence Integrity
 
 **DeepSeek Harness 的变更感知质量闭环。**
 
@@ -8,7 +8,7 @@
 
 Quality Loop 在首次编辑前捕获基线，只让可归因的新增问题触发修复与续轮。编辑后给出快速 lint 增量；任务完成前验证类型和受影响测试，用 Quality Receipt 说明实际检查了什么。
 
-**v0.7.0 — Evidence Integrity。** 完整参数见 [English README](README.md)。
+**v0.7.1 — Evidence Integrity（兼容 DSH 0.3）。** 完整参数见 [English README](README.md)。
 
 新增有时间、条目数和字节预算的只读内容检查点，覆盖 shell/bash/pwsh、自定义脚本、
 新增、删除和跨目录重命名（保守表示为删除＋新增）。保留 edit/write 的历史债务保护和
@@ -22,7 +22,7 @@ Quality Receipt 新增 `evidenceCoverage`：记录范围、排除目录、SHA-25
 安装已发布版本：
 
 ```sh
-dsh plugin --profile web add dsh-lint-loop@0.7.0
+dsh plugin --profile web add dsh-lint-loop@0.7.1
 ```
 
 [架构与实验](docs/evidence-integrity.md) · [验证记录](docs/release-evidence/v0.7.0/verification.md) ·
@@ -82,7 +82,7 @@ Quality Loop：安全修复新 lint → 检测新类型/测试失败 → 有上�
     mode: balanced
 ```
 
-原有配置兼容；高级字段覆盖 preset。新增 `completionChecks`、`qualityTimeoutMs`、`qualityMaxFiles`（2000）、`qualityMaxChecks`（32）。Node 22/24 与现有 DSH 0.1/0.2 peer 范围保留。
+原有配置兼容；高级字段覆盖 preset。新增 `completionChecks`、`qualityTimeoutMs`、`qualityMaxFiles`（2000）、`qualityMaxChecks`（32）。支持 Node 22/24 与 DSH 0.1/0.2/0.3（`>=0.1.0-rc.1 <0.2.0-0 || >=0.2.0-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`），Cordis peer 保持 `^4.0.1`。
 
 Evidence Integrity 另有 `trackingTimeoutMs`（每次只读扫描 2000ms）、`trackingMaxBytes`（共享 32MiB）
 和 `trackingMaxFileBytes`（单文件 2MiB）。达到预算会明确标记证据不完整；不会缩小范围后宣称 CLEAN。

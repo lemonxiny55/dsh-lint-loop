@@ -1,12 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 — 2026-12-20
 
-- **fix(evidence):** trace verified native `apply_patch` commits by capturing authoritative
-  pre-edit lint baselines for patch targets, validating canonical operation metadata,
-  `affectedPaths`, and before/after bytes against workspace checkpoints, admitting genuinely
-  empty canonical patches without poisoning coverage, and revoking provisional attribution and
-  prompt feedback when an authoritative `tools/result` fails.
+Thanks to **b4db1n** for contributing PR `#9` to trace verified native `apply_patch` commits.
+
 - **fix(compat):** admit the DSH 0.3 host line by adding `>=0.3.0-0 <0.4.0-0` to the
   `@deepseek-ai/dsh-tools` peer range while preserving the existing 0.1 and 0.2 clauses.
   The 0.3.0 loader rejects the previous range because `0.3.0-rc.2` falls outside `<0.3.0-0`.
@@ -14,6 +11,16 @@
   removed from later 0.2/0.3 exports maps; the root entry still exports them), and the
   devDependency pins move to `@deepseek-ai/dsh-tools@0.3.0-rc.2` with `@deepseek-ai/cordis@~4.2.0`.
   The existing Cordis peer (`^4.0.1`) and the `engines.node` range are unchanged.
+- **fix(evidence):** trace verified native `apply_patch` commits by capturing authoritative
+  pre-edit lint baselines for patch targets, validating canonical operation metadata,
+  `affectedPaths`, and before/after bytes against workspace checkpoints, admitting genuinely
+  empty canonical patches without poisoning coverage, failing closed on unconfirmed patches,
+  and revoking provisional attribution and prompt feedback when an authoritative `tools/result`
+  fails.
+- **fix(quality,section):** skip verified deleted files in per-file lint requests during
+  `verifyQuality()` while keeping them in `changedFiles`, `evidenceCoverage.changes`, and
+  impacted test selection; preserve surviving cached diagnostics and requeue surviving
+  in-flight files when `LintSection.invalidate()` runs.
 
 ## 0.7.0 — Evidence Integrity (2026-10-21)
 
