@@ -82,7 +82,7 @@ Quality Loop：安全修复新 lint → 检测新类型/测试失败 → 有上�
     mode: balanced
 ```
 
-原有配置兼容；高级字段覆盖 preset。新增 `completionChecks`、`qualityTimeoutMs`、`qualityMaxFiles`（2000）、`qualityMaxChecks`（32）。支持 Node 22/24 与 DSH 0.1/0.2/0.3（`>=0.1.0-rc.1 <0.2.0-0 || >=0.2.0-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0`），Cordis peer 保持 `^4.0.1`。
+原有配置兼容；高级字段覆盖 preset。新增 `completionChecks`、`qualityTimeoutMs`、`qualityMaxFiles`（2000）、`qualityMaxChecks`（32）。支持 Node 22/24 与 DSH 0.1/0.2/0.3/0.4（`>=0.1.0-rc.1 <0.2.0-0 || >=0.2.0-0 <0.3.0-0 || >=0.3.0-0 <0.4.0-0 || >=0.4.0-0 <0.5.0-0`），Cordis peer 保持 `^4.0.1`。
 
 Evidence Integrity 另有 `trackingTimeoutMs`（每次只读扫描 2000ms）、`trackingMaxBytes`（共享 32MiB）
 和 `trackingMaxFileBytes`（单文件 2MiB）。达到预算会明确标记证据不完整；不会缩小范围后宣称 CLEAN。

@@ -43,6 +43,12 @@ jobs:
       - name: DSH 0.3.0-rc.2 API
         if: matrix.node-version == 24
         run: node scripts/check-dsh-api.mjs .cache/dsh030 "DSH 0.3.0-rc.2"
+      - name: Install exact published DSH 0.4.0-rc.1
+        if: matrix.node-version == 24
+        run: npm install --prefix .cache/dsh040 @deepseek-ai/dsh@0.4.0-rc.1 @deepseek-ai/dsh-tools@0.4.0-rc.1 @deepseek-ai/cordis@4.3.0 --no-audit --no-fund
+      - name: DSH 0.4.0-rc.1 API
+        if: matrix.node-version == 24
+        run: node scripts/check-dsh-api.mjs .cache/dsh040 "DSH 0.4.0-rc.1"
       - name: Real DSH AgentLoop with real lint, compiler and tests
         run: node scripts/dsh-runtime-demo.mjs
       - uses: actions/upload-artifact@v4
