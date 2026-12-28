@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.7.2 — 2026-12-28
 
 - **fix(compat):** admit the DSH 0.4 host line by adding `>=0.4.0-0 <0.5.0-0` to the
-  `@deepseek-ai/dsh-tools` peer range while preserving the existing 0.1, 0.2, and 0.3 clauses.
-  The 0.4.0 loader rejects the previous range because `0.4.0-rc.1` falls outside `<0.4.0-0`.
+  `@deepseek-ai/dsh-tools` peer range while preserving the existing 0.1, 0.2, and 0.3 clauses
+  (`#10`). The 0.4.0 loader rejects the previous range because `0.4.0-rc.1` falls outside `<0.4.0-0`.
   Bump devDependency pins to `@deepseek-ai/dsh-tools@0.4.0-rc.1` with `@deepseek-ai/cordis@~4.3.0`
   and add a DSH `0.4.0-rc.1` API verification leg on Node 24 in CI. The existing Cordis peer
   (`^4.0.1`) and `engines.node` range are unchanged.

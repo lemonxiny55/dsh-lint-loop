@@ -1,4 +1,4 @@
-# dsh-lint-loop — v0.7.1 Evidence Integrity
+# dsh-lint-loop — v0.7.2 Evidence Integrity
 
 **DeepSeek Harness 的变更感知质量闭环。**
 
@@ -8,7 +8,7 @@
 
 Quality Loop 在首次编辑前捕获基线，只让可归因的新增问题触发修复与续轮。编辑后给出快速 lint 增量；任务完成前验证类型和受影响测试，用 Quality Receipt 说明实际检查了什么。
 
-**v0.7.1 — Evidence Integrity（兼容 DSH 0.3）。** 完整参数见 [English README](README.md)。
+**v0.7.2 — Evidence Integrity（兼容 DSH 0.4）。** 完整参数见 [English README](README.md)。
 
 新增有时间、条目数和字节预算的只读内容检查点，覆盖 shell/bash/pwsh、自定义脚本、
 新增、删除和跨目录重命名（保守表示为删除＋新增）。保留 edit/write 的历史债务保护和
@@ -22,7 +22,7 @@ Quality Receipt 新增 `evidenceCoverage`：记录范围、排除目录、SHA-25
 安装已发布版本：
 
 ```sh
-dsh plugin --profile web add dsh-lint-loop@0.7.1
+dsh plugin --profile web add dsh-lint-loop@0.7.2
 ```
 
 [架构与实验](docs/evidence-integrity.md) · [验证记录](docs/release-evidence/v0.7.0/verification.md) ·
